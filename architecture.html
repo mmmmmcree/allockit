@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AllocKit · 设计目标与架构</title>
+<style>
+*{box-sizing:border-box}
+body{color:#232c2b;background:#fcfdfc;margin:0;font:16px/1.85 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+.layout{max-width:1150px;margin:auto;display:grid;grid-template-columns:200px minmax(0,1fr);gap:64px;padding:56px 36px 100px}
+nav{position:sticky;top:32px;align-self:start;counter-reset:part;font-size:15px;max-height:90vh;overflow:auto}
+nav b{display:block;border-top:4px solid #007565;padding:14px 0 20px}
+a{color:#006b5c;text-underline-offset:4px}
+nav a{display:block;text-decoration:none;padding:7px 0;color:#414e4b}
+nav a:before,h2:before{counter-increment:part;content:counter(part,decimal-leading-zero);color:#087463;font:14px Consolas,monospace;margin-right:14px}
+nav a:hover,h2:target{color:#007463;background:#e4f4ed}
+main{counter-reset:part;min-width:0}
+h1,h2,h3{line-height:1.45;text-wrap:balance;scroll-margin-top:22px}
+h1{font-size:40px;margin:0}
+h1+p{font-size:19px}
+h2{font-size:25px;border-top:1px solid #ccd9d5;padding-top:24px;margin:48px 0 15px}
+h3{font-size:19px;margin-top:32px}
+blockquote{font-size:14px;color:#515f5a;margin:22px 0;border-left:3px solid #df933a;padding-left:15px}
+code{font:0.94em Consolas,monospace;color:#76432b;background:#f7efe8}
+ul,ol{padding-left:1.55em}li{margin:10px 0}li::marker{color:#007565;font-weight:bold}
+table{border-collapse:collapse;width:100%;font-size:15px;line-height:1.65;margin:24px 0}
+th,td{text-align:left;vertical-align:top;border-bottom:1px solid #dbe2de;padding:12px}th{background:#e7f3ef}td:first-child{font-weight:600;width:23%}
+figure{margin:24px 0;background:#f0f4f2;padding:20px;font-size:15px;break-inside:avoid}
+.paths{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr));gap:20px}
+.paths div{display:grid;gap:6px}.paths small{color:#006b5c;font:14px/1.8 Consolas,monospace}.paths span{border-top:1px solid #bccdc6;padding-top:8px}
+.bar{display:grid;grid-template-columns:16fr 10fr 6fr 32fr;height:30px;background:#d6dfdb;margin:12px 0}
+.bar i:nth-child(2),.key b:first-child:before{background:#087768}.bar i:nth-child(3),.key b:last-child:before{background:#e6a142}
+.key{display:flex;flex-wrap:wrap;gap:6px 24px;font-size:14px}.key b:before{content:"";display:inline-block;width:11px;height:11px;margin-right:7px}
+@media(max-width:850px){.layout{display:block;padding:24px 18px 64px}nav{position:static;margin-bottom:24px;max-height:none}nav b{padding-bottom:4px}nav a{display:inline-block;margin-right:16px;padding:3px 0}nav a:before{margin-right:5px}th,td{padding:8px 5px}table{font-size:14px}h1{font-size:32px}h1+p{font-size:17px}h2{font-size:22px}}
+@media print{nav{display:none}.layout{display:block;padding:0}body{font-size:11pt}h2,h3{break-after:avoid}tr{break-inside:avoid}figure{print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav aria-label="章节目录">
+<b>AllocKit · 设计与架构</b>
+<a href="#section">设计目标</a>
+<a href="#section-1">架构与依赖</a>
+<a href="#section-2">算法协议</a>
+<a href="#buddy">一次 Buddy 分配</a>
+<a href="#cpu-pmr">CPU 与 PMR</a>
+<a href="#vulkan-context">Vulkan 与 Context</a>
+<a href="#section-5">待验证的决策</a>
+</nav>
+<main>
+<h1 id="allockit">AllocKit</h1>
+<p>AllocKit 是面向现代 C++ 的区间分配算法与协议库。它回答两个问题：<strong>这次请求可以占用哪段区间？交还时，算法需要哪些信息？</strong> 区间对应什么资源、何时可以交还，由接入方决定。</p>
+<blockquote>
+<p>设计草案 · 仅含文档。算法名和资源名用于说明职责，尚未确定 C++ API。参阅 <a href="README.md">Markdown 原文</a>。</p>
+</blockquote>
+<h2 id="section">设计目标</h2>
+<p>设想把同一个 Buddy 算法分别用于 CPU 堆、不可映射的 GPU 缓冲区和描述符槽位。三者都可以用整数区间表达，但只有第一种场景需要返回 CPU 指针。因此，AllocKit 的核心只处理区间和算法状态，允许把元数据完全放在被分配区间之外。</p>
+<ul>
+<li><strong>复用算法。</strong> 每个实例约定一种计量单位，例如字节或槽位。容量、偏移、长度和对齐都使用该单位。算法不解引用受管空间。</li>
+<li><strong>按能力组合。</strong> 每个算法声明自己的输入、输出和回收条件。接入方可以使用自己的记录类型，无需继承统一基类或预留所有算法的字段。</li>
+<li><strong>保留资源协议的独立性。</strong> <code>std::pmr::memory_resource</code> 和 <code>vkc::memory_resource</code> 都是外部扩展点。AllocKit 不定义它们的适配器，也不依赖 memalloc、Vulkan 或 VMA。</li>
+</ul>
+<h2 id="section-1">架构与依赖</h2>
+<p>这里有两类协议。<strong>算法协议</strong>约定如何操作区间，由 AllocKit 定义。<strong>资源协议</strong>约定使用者能获得什么、如何归还，由标准库或领域库定义。资源实现负责在两者之间转换。</p>
+
+<figure class="paths">
+<div><b>CPU · LibA</b><small>↓ std::pmr::memory_resource</small><strong>memalloc 或应用实现</strong><span>存储：CPU 内存提供者<br>区间：AllocKit</span></div>
+<div><b>Vulkan · 应用 / 渲染模块</b><small>↓ vkc 资源协议</small><strong>Context 选择的资源实现</strong><span>存储：VMA 支持的 Buffer<br>区间：AllocKit 或其他策略</span></div>
+</figure>
+<p>图中的箭头表示请求经过的接口。应用负责装配，消费者只接触资源协议。两条路径可以独立使用，也可以在同一个进程中选择不同算法。</p>
+<table>
+<thead>
+<tr>
+<th>角色</th>
+<th>持有的状态</th>
+<th>做出的决定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AllocKit 算法实例</td>
+<td>空闲区间、阶数、游标等元数据</td>
+<td>放置、拆分、合并或推进游标</td>
+</tr>
+<tr>
+<td>资源实现</td>
+<td>实际存储块、算法实例、分配记录</td>
+<td>选块、扩容、映射、回收与同步</td>
+</tr>
+<tr>
+<td>应用或 Context</td>
+<td>预算、配置、使用完成的依据</td>
+<td>选择默认实现或注入替代实现</td>
+</tr>
+<tr>
+<td>消费者</td>
+<td>指针、资源视图或逻辑句柄</td>
+<td>按资源协议使用并交还</td>
+</tr>
+</tbody>
+</table>
+<h2 id="section-2">算法协议</h2>
+<p>协议应同时描述<strong>怎样产出结果</strong>和<strong>回收时怎样读取结果</strong>。以 Buddy 为例，接入方可以提供一个接收 <code>offset</code> 和 <code>order</code> 的构造操作，也可以把算法返回的二元组嵌入自己的记录。归还时只需向原实例提供这两个值。最终采用成员访问、traits 还是回调，留到接口验证阶段决定。</p>
+<table>
+<thead>
+<tr>
+<th>候选算法</th>
+<th>接入方需要保留的信息</th>
+<th>回收约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Buddy</td>
+<td>相对偏移、阶数</td>
+<td>可乱序归还；同阶伙伴空闲时合并</td>
+</tr>
+<tr>
+<td>Linear</td>
+<td>当前批次的边界或所属实例</td>
+<td>整批结束后重置，不承诺单项回收</td>
+</tr>
+<tr>
+<td>Stack</td>
+<td>回退标记</td>
+<td>回退使标记之后的分配一并失效</td>
+</tr>
+<tr>
+<td>Ring</td>
+<td>顺序号或结束位置</td>
+<td>仅连续完成的前缀可以复用</td>
+</tr>
+<tr>
+<td>Pool</td>
+<td>固定大小的槽位索引</td>
+<td>单独归还槽位</td>
+</tr>
+<tr>
+<td>TLSF</td>
+<td>实现约定的块标识</td>
+<td>定位原块，更新相邻区间与空闲索引</td>
+</tr>
+</tbody>
+</table>
+<p>这些是候选能力，不是首版交付清单。要求任意顺序释放的组合器不能假定 Ring 能立即回收任意一项。若需要这种组合，资源层必须保存完成状态并延后回收，或换用支持乱序释放的算法。</p>
+<h3 id="section-3">共同约束</h3>
+<ul>
+<li>在容量为 <code>C</code> 的实例中，成功分配的占用区间必须位于 <code>[0, C)</code> 内，与其他有效占用互不重叠。请求长度与实际占用长度分别记录。</li>
+<li>对齐必须声明参照原点。若资源要求绝对地址对齐，接入方须保证块基址兼容，或显式补偿偏移并保留原始回收凭据。</li>
+<li>非法请求、算术溢出和空间不足都不能产生有效分配或丢失可用区间。若外层构造记录可能失败，应预留记录空间或提供符合算法语义的回滚机制。</li>
+<li>释放凭据只在原实例及其有效期内成立。资源层负责路由，避免重复释放和重置后误用。跨线程访问的同步责任必须明确。</li>
+</ul>
+<h2 id="buddy">一次 Buddy 分配</h2>
+<p>假设 Context 选中了容量为 64 KiB 的块 B，最小单元为 4 KiB。这里约定 0 阶对应一个最小单元，<code>n</code> 阶占用 <code>4 KiB × 2^n</code>。块起点满足本例的对齐条件。</p>
+<ol>
+<li><strong>请求。</strong> 消费者需要 10 KiB，要求按 4 KiB 对齐。资源层选中 B，向其 Buddy 实例请求区间。</li>
+<li><strong>放置。</strong> 1 阶只有 8 KiB，2 阶有 16 KiB。假设算法选中 <code>[16, 32) KiB</code>，返回偏移 16 KiB、阶数 2。</li>
+<li><strong>组合。</strong> 资源层保存块标识 B、偏移 16 KiB、阶数 2 和请求长度 10 KiB。消费者只获得 <code>[16, 26) KiB</code> 的视图。剩余 6 KiB 属于这次分配的内部碎片。</li>
+<li><strong>归还。</strong> 资源层确认所有使用都结束后，用 B 找到原实例，交还偏移和阶数。算法回收完整的 16 KiB；若 <code>[0, 16) KiB</code> 也空闲且未再拆分，就合并为 3 阶块。</li>
+</ol>
+
+<figure><figcaption>块 B · 64 KiB</figcaption>
+<div class="bar" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+<div class="key"><b>16–26 KiB · 请求 10 KiB</b><b>26–32 KiB · 内部碎片 6 KiB</b></div></figure>
+<p><strong>为什么要保存块标识？</strong> 另一个块也可能同时返回相同的偏移和阶数。它们足以让 Buddy 在已知实例中回收，却不能单独标识跨块分配。若块标识可以复用，还需要代际或等效的失效检查。</p>
+<h2 id="cpu-pmr">CPU 与 PMR</h2>
+<p>应用可以把 AllocKit 的 Buddy 与 memalloc 的存储提供者组合成 PMR 资源，再将该资源传给 LibA。LibA 只依赖标准接口。应用也可以直接传入另一种 PMR 实现，LibA 的代码无需变化。</p>
+<p>在上例中，CPU 资源将块 B 的字节基址加上 16 KiB，返回满足对齐的指针。释放时，PMR 调用方提供的是指针、请求字节数与对齐值。资源实现可以用指针索引外部记录，找回 B 和阶数；不能把请求的 10 KiB 当成要交还的完整区间。资源及其后备存储必须活到最后一次使用和归还结束。</p>
+<h2 id="vulkan-context">Vulkan 与 Context</h2>
+<p>以 Buffer 子分配为例，资源实现通过 VMA 获得底层 Buffer 和对应的分配，AllocKit 只在 Buffer 的逻辑范围内划分区间。返回给消费者的是 Buffer、相对偏移与可用长度。交还子区间时，底层 Buffer 可以继续服务其他分配。</p>
+<p><strong>Context 配置策略，块保存状态。</strong> 例如两个 Context 都提供持久资源，一个选 Buddy，另一个选 TLSF。若采用每块一个实例的设计，扩容时由同一配置为新块创建独立实例。旧分配始终回到原实例，切换配置不能改变已有凭据的解释。</p>
+<table>
+<thead>
+<tr>
+<th>资源语义</th>
+<th>可选策略</th>
+<th>允许复用的时机</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>持久资源</td>
+<td>Buddy、TLSF</td>
+<td>逻辑释放且所有相关 GPU 使用完成</td>
+</tr>
+<tr>
+<td>瞬态资源</td>
+<td>Linear、Stack</td>
+<td>整批工作完成，或回退范围内的使用均结束</td>
+</tr>
+<tr>
+<td>回读资源</td>
+<td>Ring、Pool</td>
+<td>GPU 写入完成且 CPU 已读完；Ring 还须满足顺序约束</td>
+</tr>
+</tbody>
+</table>
+<p>例如回读请求 A、B 依次分配，CPU 先读完 B。资源层可以把 B 标为完成，但只要 A 仍被使用，Ring 的回收游标就不能越过 A。若经常出现这种情况，可以考虑独立归还的 Pool。算法只接收可回收的通知，不解释 GPU 时间线或 CPU 读者状态。</p>
+<h3 id="section-4">两种集成方式</h3>
+<ul>
+<li><strong>应用装配。</strong> <code>vulkan_components</code> 提供资源协议和 VMA 支持，应用注入使用 AllocKit 的实现。适合应用已有统一管理逻辑，或需要自行选择算法版本的情况。</li>
+<li><strong>私有集成。</strong> <code>vulkan_components</code> 可以在内部使用 AllocKit 提供默认资源，同时保留按 Context 替换的入口。公开头文件和配置类型不暴露 AllocKit 的具体类型，普通调用方无需参与算法装配。</li>
+</ul>
+<p>两条路径可以共存。是否随 <code>vulkan_components</code> 提供默认实现是该项目的决策，不影响 AllocKit 的协议，也不要求 AllocKit 反向依赖图形库。</p>
+<h2 id="section-5">待验证的决策</h2>
+<p>首轮设计验证可以选 Buddy 与 Linear：前者要求精确归还单项，后者按批次回收。两者足以检验协议是否错误地强制了统一释放方式。</p>
+<ol>
+<li><strong>结果表示。</strong> 用两种不同布局的外部记录接入同一 Buddy 实例，验证只需读写偏移和阶数。比较直接构造与返回凭据两种方案的失败处理。</li>
+<li><strong>元数据。</strong> 在没有任何受管内存指针的情况下完成拆分与合并。比较调用方提供固定空间和允许动态增长的成本及耗尽行为。</li>
+<li><strong>边界行为。</strong> 明确零长度、非标准对齐、容量取整和错误报告的约定。验证失败后仍能分配原有空闲区间，全部归还后能够恢复整块容量。</li>
+<li><strong>替换成本。</strong> 让同一个消费者使用两种资源实现，检查算法类型是否泄漏到公共接口，以及跨块、延迟释放和重置能否保持正确的归属。</li>
+</ol>
+</main>
+</div>
+</body>
+</html>
